@@ -191,7 +191,7 @@ void DMKPtTree<Real, DIM>::build_tree(const sctl::Vector<Real> &r_src, const sct
     // only gets a pointer which gets re-used on Broadcast
     {
         sctl::Vector<Real> data;
-        sctl::Vector<long> count;
+        sctl::Vector<sctl::Long> count;
         this->GetData(data, count, "pdmk_src");
         r_src_sorted_owned = data;
         r_src_cnt_owned = count;
@@ -322,7 +322,7 @@ void DMKPtTree<Real, DIM>::update_charges(const Real *charge, const Real *normal
     // Retrieve the sorted owned charges
     {
         sctl::Vector<Real> data;
-        sctl::Vector<long> count;
+        sctl::Vector<sctl::Long> count;
         this->GetData(data, count, "pdmk_charge");
         charge_sorted_owned = data;
         charge_cnt_owned = count;
@@ -431,7 +431,7 @@ void DMKPtTree<Real, DIM>::accumulate_subtree_counts() {
             src_counts_with_halo[i_node] += r_src_cnt_with_halo[i_node];
             src_counts_owned[i_node] += r_src_cnt_owned[i_node];
             trg_counts_owned[i_node] += r_trg_cnt_owned[i_node];
-            n_trg_max_ = std::max(r_trg_cnt_owned[i_node], n_trg_max_);
+            n_trg_max_ = std::max<long>(r_trg_cnt_owned[i_node], n_trg_max_);
 
             const int parent = node_lists[i_node].parent;
             if (parent != -1) {

@@ -57,8 +57,11 @@ endif()
 
 if (CMAKE_CXX_COMPILER_ID MATCHES "Intel")
   set(DMK_VECLIB_DEFINE "SCTL_HAVE_SVML")
-else()
+elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(DMK_VECLIB_DEFINE "SCTL_HAVE_LIBMVEC")
+else()
+  # libmvec is glibc-only; no vector math library on e.g. macOS
+  set(DMK_VECLIB_DEFINE "DMK_NO_VECLIB")
 endif()
 
 # Disable google tests and HDF5 for NDA
