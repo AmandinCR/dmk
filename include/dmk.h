@@ -16,6 +16,7 @@ typedef enum {
     DMK_STOKESLET = 3,
     DMK_STRESSLET = 4,
     DMK_LAPLACE_DIPOLE = 5,
+    DMK_MATERN = 6, ///< Matern covariance; lambda = fparam, plus matern_nu, matern_sigma2 (see pdmk_params)
 } dmk_ikernel;
 
 typedef enum {
@@ -90,6 +91,10 @@ typedef struct pdmk_params {
     uint32_t debug_flags DMK_DEFAULT(0);     ///< Debug params bit field, see above
     double debug_params[8] DMK_DEFAULT({0}); ///< 0: beta, 1: order, rest: placeholders
     dmk_eval_path eval_path DMK_DEFAULT(DMK_EVAL_PATH_CPU); ///< CPU / GPU
+    // DMK_MATERN only (n_dim = 2): C(r) = sigma2 * 2^(1-nu)/Gamma(nu) * (lambda r)^nu K_nu(lambda r), with
+    // lambda = fparam = sqrt(2 nu)/ell_c and nu in {1, 2, 3}. Potentials include the diagonal term C(0) = sigma2.
+    double matern_nu DMK_DEFAULT(1.0);     ///< Matern smoothness nu
+    double matern_sigma2 DMK_DEFAULT(1.0); ///< Matern variance sigma^2
 } pdmk_params;
 // clang-format on
 

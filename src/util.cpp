@@ -1,6 +1,9 @@
 #include <dmk.h>
 #include <dmk/chebychev.hpp>
 #include <dmk/fortran.h>
+#include <dmk/fourier_data.hpp>
+#include <dmk/matern.hpp>
+#include <dmk/prolate0_fun.hpp>
 #include <dmk/types.hpp>
 #include <dmk/util.hpp>
 
@@ -13,6 +16,20 @@ double calc_bandlimiting(const pdmk_params &p) {
     double d = -std::log10(p.eps);
     if (p.kernel == DMK_STOKESLET || p.kernel == DMK_STRESSLET) {
         return M_PI / 3.0 * std::ceil(3.0 / M_PI * (0.69 + d) / 0.39);
+    }
+    if (p.kernel == DMK_MATERN) {
+        // The window is set to zero past x = 1, an error of about phi_m(1), which is far above psi(1)/psi(0) at the
+        // same beta. Raise beta from beta0 in steps of 0.25 until phi_m(1) <= psi_beta0(1)/psi_beta0(0), the edge
+        // value the other kernels get, capped so the proxy order ceil(1.43 beta - 3.26) stays within max_proxy_order.
+        const double beta0 = 2.664 * d + 0.306;
+        const Prolate0Fun pf0(beta0, 10000);
+        const double target = pf0.eval_val(1.0) / pf0.eval_val(0.0);
+        const int m = matern::order(p.matern_nu);
+        const double beta_max = (max_proxy_order + 3.26) / 1.43;
+        double beta = beta0;
+        while (beta + 0.25 <= beta_max && MaternWindow(Prolate0Fun(beta, 10000), m).phi(1.0) > target)
+            beta += 0.25;
+        return beta;
     }
 
     // Each spatial derivative taken on the kernel makes solution

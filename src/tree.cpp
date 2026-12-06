@@ -757,6 +757,8 @@ template <typename Real, int DIM>
 void DMKPtTree<Real, DIM>::precompute_window_difference_data() {
     sctl::Profile::Scoped profile("precompute_window_difference_data", &comm_);
     sctl::Vector<Real> kernel_ft;
+    // Kernel parameters for the free-space Fourier-kernel routines: DMK_MATERN reads all three, the others only [0].
+    const double kparams[3] = {params.fparam, params.matern_nu, params.matern_sigma2};
 
     if (params.use_periodic) {
         const int n_pw_periodic = expansion_constants.n_pw_periodic;
@@ -786,7 +788,7 @@ void DMKPtTree<Real, DIM>::precompute_window_difference_data() {
         window_fourier_data.poly2pw.ReInit(n_order * n_pw);
         window_fourier_data.pw2poly.ReInit(n_order * n_pw);
         window_fourier_data.radialft.ReInit(n_pw_modes);
-        get_windowed_kernel_ft<Real, DIM>(params.kernel, &params.fparam, fourier_data.beta(), n_pw, boxsize[0],
+        get_windowed_kernel_ft<Real, DIM>(params.kernel, kparams, fourier_data.beta(), n_pw, boxsize[0],
                                           fourier_data.prolate0_fun, kernel_ft);
         util::mk_tensor_product_fourier_transform(DIM, n_pw, ndview<Real, 1>({kernel_ft.Dim()}, &kernel_ft[0]),
                                                   ndview<Real, 1>({n_pw_modes}, &window_fourier_data.radialft[0]));
@@ -806,7 +808,7 @@ void DMKPtTree<Real, DIM>::precompute_window_difference_data() {
             lfd.pw2poly.ReInit(n_order * n_pw);
 
             const bool is_root = (i_level == 0);
-            get_difference_kernel_ft<Real, DIM>(is_root, params.kernel, &params.fparam, fourier_data.beta(), n_pw,
+            get_difference_kernel_ft<Real, DIM>(is_root, params.kernel, kparams, fourier_data.beta(), n_pw,
                                                 boxsize[i_level], fourier_data.prolate0_fun, kernel_ft);
             util::mk_tensor_product_fourier_transform(DIM, n_pw, ndview<Real, 1>({kernel_ft.Dim()}, &kernel_ft[0]),
                                                       ndview<Real, 1>({n_pw_modes}, &lfd.radialft[0]));
@@ -913,6 +915,20 @@ void DMKPtTree<Real, DIM>::build_evaluators() {
     if (params.eval_path == DMK_EVAL_PATH_GPU)
         return;
 
+    // MATERN, like YUKAWA, has level-dependent residual fits (lambda breaks scale invariance). They are one digit
+    // tighter than eps: the kernel is bounded, so the fit error added once per near pair is not small next to the
+    // potential, as it is for the singular kernels.
+    if (params.kernel == DMK_MATERN) {
+        evaluator_by_level_src.clear();
+        for (int level = 0; level < n_lvl; ++level) {
+            const auto fit = fourier_data.matern_residual_fit(level, n_digits + 1);
+            evaluator_by_level_src.push_back(
+                make_evaluator_matern<Real>(fit, params.fparam, int(params.matern_nu), params.matern_sigma2));
+        }
+        evaluator_by_level_trg = evaluator_by_level_src;
+        return;
+    }
+
     // YUKAWA has no AOT/JIT residual evaluator; it builds its own per-level
     // evaluators in the block below. Every other kernel requires a working
     // AOT/JIT evaluator, so a failure there is fatal (an empty evaluator array
@@ -1014,7 +1030,8 @@ void DMKPtTree<Real, DIM>::generate_metadata() {
     proxy_down_zeroed.resize(n_boxes());
     std::tie(c2p, p2c) = dmk::chebyshev::get_c2p_p2c_matrices<Real>(DIM, expansion_constants.n_order);
     fourier_data = FourierData<Real>(params.kernel, DIM, params.eps, expansion_constants.n_pw_win,
-                                     expansion_constants.n_pw_diff, params.fparam, expansion_constants.beta, boxsize);
+                                     expansion_constants.n_pw_diff, params.fparam, expansion_constants.beta, boxsize,
+                                     params.matern_nu, params.matern_sigma2);
     precompute_window_difference_data();
     build_evaluators();
     build_self_correction_work_list();

@@ -2,6 +2,7 @@
 #define DIRECT_HPP
 
 #include <dmk.h>
+#include <dmk/matern.hpp>
 #include <dmk/types.hpp>
 #include <dmk/util.hpp>
 
@@ -28,6 +29,8 @@ inline int get_kernel_input_dim(int dim, dmk_ikernel kernel) {
         return dim;
     case DMK_LAPLACE_DIPOLE:
         return dim;
+    case DMK_MATERN:
+        return 1;
     }
     throw std::runtime_error("Invalid kernel");
 }
@@ -71,6 +74,10 @@ inline int get_kernel_output_dim(int dim, dmk_ikernel kernel, dmk_eval_type flag
             return 1;
         if (flags == DMK_POTENTIAL_GRAD)
             return 1 + dim;
+        break;
+    case DMK_MATERN: // potential only
+        if (flags == DMK_POTENTIAL)
+            return 1;
         break;
     }
     using dmk::util::to_string;
@@ -144,6 +151,12 @@ residual_evaluator_range_func<Real> make_esp_range_evaluator_aot(dmk_ikernel ker
 template <typename Real>
 residual_evaluator_func<Real> make_evaluator_yukawa(dmk_eval_type eval_level, int n_dim, int n_digits,
                                                     std::vector<Real> coeffs, int n_coeffs_log = 0);
+
+// 2D Matern residual evaluator for one level (potential only, double-precision arithmetic), from the level's
+// residual fit (matern.hpp). Pairs with r^2 <= thresh2 or r^2 >= d2max are skipped; rsc/cen are unused.
+template <typename Real>
+residual_evaluator_func<Real> make_evaluator_matern(const matern::ResidualFit &fit, double lambda, int nu,
+                                                    double sigma2);
 } // namespace dmk
 
 #endif

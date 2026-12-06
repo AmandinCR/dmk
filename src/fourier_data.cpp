@@ -4,6 +4,7 @@
 #include <dmk/fortran.h>
 #include <dmk/fourier_data.hpp>
 #include <dmk/legeexps.hpp>
+#include <dmk/matern.hpp>
 #include <dmk/planewave.hpp>
 #include <dmk/polyfit.hpp>
 #include <dmk/prolate0_fun.hpp>
@@ -423,10 +424,228 @@ inline void stokes_windowed_kernel_ft(const double *rpars, Real beta, int npw, R
         return stokes_3d_windowed_kernel_ft<Real>(rpars, beta, npw, boxsize, pf, windowed_ft);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// DMK_MATERN, 2D only (latex/matern_dmk_method.tex). rpars = {lambda, nu, sigma2}.
+// ---------------------------------------------------------------------------------------------------------------
+
+namespace {
+// Gauss-Legendre nodes/weights on [a, b].
+void gauss_legendre(int n, double a, double b, std::vector<double> &x, std::vector<double> &w) {
+    x.resize(n);
+    w.resize(n);
+    legerts(1, n, x.data(), w.data());
+    for (int i = 0; i < n; ++i) {
+        x[i] = a + 0.5 * (x[i] + 1.0) * (b - a);
+        w[i] *= 0.5 * (b - a);
+    }
+}
+
+// Composite Gauss-Legendre on [0, kmax], 32 nodes per panel with breakpoints 0, b, 2b, 4b, ..., kmax and
+// b = min(lambda, kmax/8), so that the peak of 1/(k^2+lambda^2)^m near k ~ lambda << kmax is resolved.
+void matern_k_quadrature(double lambda, double kmax, std::vector<double> &k, std::vector<double> &w) {
+    constexpr int n_per_panel = 32;
+    std::vector<double> breaks{0.0};
+    double b = std::min(lambda, kmax / 8);
+    while (b < kmax) {
+        breaks.push_back(b);
+        b *= 2;
+    }
+    breaks.push_back(kmax);
+    k.clear();
+    w.clear();
+    std::vector<double> xp, wp;
+    for (std::size_t p = 0; p + 1 < breaks.size(); ++p) {
+        gauss_legendre(n_per_panel, breaks[p], breaks[p + 1], xp, wp);
+        k.insert(k.end(), xp.begin(), xp.end());
+        w.insert(w.end(), wp.begin(), wp.end());
+    }
+}
+
+// W_l(r) = (1/2 pi) \int_0^{k*} What_l(k) J_0(kr) k dk, with What_l = A phi_m(xi h/c)/xi^(2m) and
+// k* = sqrt((c/h)^2 - lambda^2), stored as W_l(r) = sum_j wts_j J_0(k_j r). Empty (W_l = 0) when lambda*h >= c.
+struct MaternWindowedKernel {
+    std::vector<double> k, wts;
+
+    MaternWindowedKernel(const MaternWindow &win, double A, double lambda, double h) {
+        const double c = win.c;
+        if (lambda * h >= c)
+            return;
+        const double kstar = std::sqrt((c / h) * (c / h) - lambda * lambda);
+        std::vector<double> gw;
+        matern_k_quadrature(lambda, kstar, k, gw);
+        wts.resize(k.size());
+        for (std::size_t j = 0; j < k.size(); ++j) {
+            const double xi = std::sqrt(k[j] * k[j] + lambda * lambda);
+            const double What = A * win.phi(xi * h / c) / std::pow(xi, 2 * win.m);
+            wts[j] = What * k[j] * gw[j] / (2 * M_PI);
+        }
+    }
+
+    double operator()(double r) const {
+        double W = 0;
+        for (std::size_t j = 0; j < k.size(); ++j)
+            W += wts[j] * util::cyl_bessel_j(0, k[j] * r);
+        return W;
+    }
+};
+
+// Modified Bessel I_n(z), integer n >= 0, by its ascending series (all terms positive; z <~ 50).
+double besseli_series(int n, double z) {
+    double term = std::pow(0.5 * z, n) / std::tgamma(n + 1.0);
+    double sum = term;
+    const double z2 = 0.25 * z * z;
+    for (int k = 1; k < 500; ++k) {
+        term *= z2 / (double(k) * double(k + n));
+        sum += term;
+        if (term <= 1e-17 * sum)
+            break;
+    }
+    return sum;
+}
+} // namespace
+
+MaternWindow::MaternWindow(const Prolate0Fun &pf, int m_) : m(m_), c(pf.c) {
+    if (m < 2 || m > 4)
+        throw std::runtime_error("MaternWindow: m must be in [2, 4], got " + std::to_string(m));
+    // 200-point Gauss-Legendre on [0,1] with weights w_j psi(t_j) / \int_0^1 psi, used for phi_m and the moments.
+    std::vector<double> wt;
+    gauss_legendre(200, 0.0, 1.0, t, wt);
+    double int_psi = 0;
+    wpsi.resize(t.size());
+    for (std::size_t j = 0; j < t.size(); ++j)
+        int_psi += (wpsi[j] = pf.eval_val(t[j]) * wt[j]);
+    for (auto &w : wpsi)
+        w /= int_psi;
+
+    // Moments M_2n = \int_0^1 t^2n psi / \int_0^1 psi.
+    constexpr int n_mom = 64;
+    moments.assign(n_mom, 0.0);
+    for (std::size_t j = 0; j < t.size(); ++j) {
+        double t2n = 1.0;
+        for (int n = 0; n < n_mom; ++n, t2n *= t[j] * t[j])
+            moments[n] += t2n * wpsi[j];
+    }
+
+    // Series coefficients a_n = binom(n-1, m-1) M_2n (1 - 4^-n) / (2n)!, n = m .. n_mom-1.
+    series_coeffs.clear();
+    double inv_fact = 1.0; // 1/(2n)!
+    for (int n = 1; n < n_mom; ++n) {
+        inv_fact /= double(2 * n - 1) * double(2 * n);
+        if (n < m)
+            continue;
+        double binom = 1.0;
+        for (int i = 1; i <= m - 1; ++i)
+            binom = binom * double(n - m + i) / double(i);
+        series_coeffs.push_back(binom * moments[n] * (1.0 - std::pow(4.0, -n)) * inv_fact);
+    }
+
+    // The subtraction formula loses a factor 1/((xi h)^2m a_m) relative to Dhat(0) = A h^2m a_m: use the series
+    // while that factor exceeds 10.
+    series_switch = std::pow(0.1 / series_coeffs[0], 1.0 / (2 * m));
+}
+
+double MaternWindow::phi(double x) const {
+    if (x > 1.0)
+        return 0.0;
+    // phi_m = sum_j coef[m][j] x^j psi^(j)(x) / psi(0), with the derivatives from the eigen-relation
+    // psi(x)/psi(0) = \int_0^1 cos(c x t) psi(t) dt / \int_0^1 psi(t) dt differentiated under the integral.
+    static constexpr double coef[3][4] = {
+        {1, -1.0 / 2, 0, 0}, {1, -5.0 / 8, 1.0 / 8, 0}, {1, -11.0 / 16, 3.0 / 16, -1.0 / 48}}; // m = 2, 3, 4
+    double d[4] = {0, 0, 0, 0}; // psi, psi', psi'', psi''' over psi(0)
+    for (std::size_t j = 0; j < t.size(); ++j) {
+        const double a = c * x * t[j], ct = c * t[j], cs = std::cos(a), sn = std::sin(a);
+        d[0] += wpsi[j] * cs;
+        d[1] -= wpsi[j] * ct * sn;
+        d[2] -= wpsi[j] * ct * ct * cs;
+        d[3] += wpsi[j] * ct * ct * ct * sn;
+    }
+    double val = 0, xj = 1;
+    for (int j = 0; j < m; ++j, xj *= x)
+        val += coef[m - 2][j] * xj * d[j];
+    return val;
+}
+
+double MaternWindow::difference_symbol_subtract(double xi, double h) const {
+    return (phi(xi * h / (2 * c)) - phi(xi * h / c)) / std::pow(xi, 2 * m);
+}
+
+double MaternWindow::difference_symbol_series(double xi, double h) const {
+    // Dhat/A = h^2m sum_{n>=m} (-1)^(n-m) a_n (xi h)^(2(n-m))
+    const double t = (xi * h) * (xi * h);
+    double sum = 0, tp = 1, sgn = 1;
+    for (std::size_t i = 0; i < series_coeffs.size(); ++i, tp *= t, sgn = -sgn) {
+        const double term = sgn * series_coeffs[i] * tp;
+        sum += term;
+        if (i > 4 && std::abs(term) < 1e-18 * std::abs(sum))
+            break;
+    }
+    return std::pow(h, 2 * m) * sum;
+}
+
+double MaternWindow::difference_symbol(double xi, double h) const {
+    return (xi * h < series_switch) ? difference_symbol_series(xi, h) : difference_symbol_subtract(xi, h);
+}
+
+// Root windowed kernel W_0 (latex "Root windowed kernel"): What_0(k) = phi_m(xi h0/c) Chat_L(k), with
+// Chat_L = 2 pi \int_0^L C(r) J_0(kr) r dr by 800-point Gauss-Legendre on [0, min(L, 60/lambda)] (C is below
+// 1e-19 sigma2 past lambda r = 60). Stored as ws * What_0 / (2 pi).
+template <typename Real>
+void matern_windowed_kernel_ft(const double *rpars, Real beta, int npw, Real boxsize, Prolate0Fun &pf,
+                               sctl::Vector<Real> &windowed_ft) {
+    const auto [hpw, ws, L] = get_PSWF_windowed_kernel_pwterms<2>(boxsize);
+    const int n_fourier = 2 * sctl::pow<2>(npw / 2) + 1;
+    windowed_ft.ReInit(n_fourier);
+
+    const double lambda = rpars[0], sigma2 = rpars[2];
+    const int nu = int(rpars[1]);
+    const MaternWindow win(pf, matern::order(nu));
+
+    constexpr int n_quad = 800;
+    std::vector<double> r, w;
+    gauss_legendre(n_quad, 0.0, std::min(double(L), 60.0 / lambda), r, w);
+    for (int j = 0; j < n_quad; ++j)
+        w[j] *= matern::kernel(nu, lambda, sigma2, r[j]) * r[j];
+
+    for (int i = 0; i < n_fourier; ++i) {
+        const double k = std::sqrt(double(i)) * hpw;
+        const double xi = std::sqrt(k * k + lambda * lambda);
+        const double window = win.phi(xi * boxsize / beta);
+        double CL = 0; // Chat_L(k) / 2 pi
+        if (window != 0.0)
+            for (int j = 0; j < n_quad; ++j)
+                CL += w[j] * util::cyl_bessel_j(0, k * r[j]);
+        windowed_ft[i] = ws * window * CL;
+    }
+}
+
+// Difference kernel D_l (latex "Difference kernels"): Dhat_l = A (phi_m(xi h/2c) - phi_m(xi h/c))/xi^2m, tabulated
+// for every level since lambda breaks scale invariance. Stored as ws * Dhat_l / (2 pi).
+template <typename Real>
+void matern_difference_kernel_ft(const double *rpars, Real beta, int npw, Real boxsize, Prolate0Fun &pf,
+                                 sctl::Vector<Real> &diff_kernel_ft) {
+    const auto [hpw, ws] = get_PSWF_difference_kernel_pwterms<2>(npw, beta, boxsize);
+    const int n_fourier = 2 * sctl::pow<2>(npw / 2) + 1;
+    diff_kernel_ft.ReInit(n_fourier);
+
+    const double lambda = rpars[0], nu = rpars[1], sigma2 = rpars[2];
+    const MaternWindow win(pf, matern::order(nu));
+    const double A = matern::fourier_constant(nu, lambda, sigma2);
+
+    for (int i = 0; i < n_fourier; ++i) {
+        const double k = std::sqrt(double(i)) * hpw;
+        const double xi = std::sqrt(k * k + lambda * lambda);
+        diff_kernel_ft[i] = ws * A * win.difference_symbol(xi, boxsize) / (2 * M_PI);
+    }
+}
+
 template <typename Real, int DIM>
 void get_windowed_kernel_ft(dmk_ikernel kernel, const double *rpars, Real beta, int npw, Real boxsize, Prolate0Fun &pf,
                             sctl::Vector<Real> &windowed_ft) {
     switch (kernel) {
+    case dmk_ikernel::DMK_MATERN:
+        if constexpr (DIM == 2)
+            return matern_windowed_kernel_ft<Real>(rpars, beta, npw, boxsize, pf, windowed_ft);
+        throw std::runtime_error("DMK_MATERN is only implemented in 2D");
     case dmk_ikernel::DMK_YUKAWA:
         return yukawa_windowed_kernel_ft<Real, DIM>(rpars, beta, npw, boxsize, pf, windowed_ft);
     case dmk_ikernel::DMK_LAPLACE:
@@ -1219,10 +1438,14 @@ inline void stokes_difference_kernel_ft(const double *rpars, Real beta, int npw,
 template <typename Real, int DIM>
 void get_difference_kernel_ft(bool init, dmk_ikernel kernel, const double *rpars, Real beta, int npw, Real boxsize,
                               Prolate0Fun &pf, sctl::Vector<Real> &diff_kernel_ft) {
-    if (init || kernel == DMK_YUKAWA)
+    if (init || kernel == DMK_YUKAWA || kernel == DMK_MATERN)
         switch (kernel) {
         case DMK_YUKAWA:
             return yukawa_difference_kernel_ft<Real, DIM>(rpars, beta, npw, boxsize, pf, diff_kernel_ft);
+        case DMK_MATERN:
+            if constexpr (DIM == 2)
+                return matern_difference_kernel_ft<Real>(rpars, beta, npw, boxsize, pf, diff_kernel_ft);
+            throw std::runtime_error("DMK_MATERN is only implemented in 2D");
         case DMK_LAPLACE:
             return laplace_difference_kernel_ft<Real, DIM>(rpars, beta, npw, boxsize, pf, diff_kernel_ft);
         case DMK_SQRT_LAPLACE:
@@ -1262,8 +1485,9 @@ void get_difference_kernel_ft(bool init, dmk_ikernel kernel, const double *rpars
 
 template <typename T>
 FourierData<T>::FourierData(dmk_ikernel kernel, int n_dim, T eps, int n_pw_win, int n_pw_diff, T fparam, double beta,
-                            const sctl::Vector<T> &boxsize_)
-    : kernel_(kernel), n_dim_(n_dim), fparam_(fparam), box_sizes_(boxsize_), n_levels_(boxsize_.Dim()) {
+                            const sctl::Vector<T> &boxsize_, double matern_nu, double matern_sigma2)
+    : kernel_(kernel), n_dim_(n_dim), fparam_(fparam), box_sizes_(boxsize_), n_levels_(boxsize_.Dim()),
+      matern_nu_(matern_nu), matern_sigma2_(matern_sigma2) {
 
     beta_ = beta;
     prolate0_fun = Prolate0Fun(beta_, 10000);
@@ -1479,6 +1703,69 @@ typename FourierData<Real>::LocalCorrectionCoeffs FourierData<Real>::local_corre
                         "residual too stiff for a degree<32 polynomial",
                         i_level, lam, bs, lam * bs));
     return out;
+}
+
+// DMK_MATERN residual fit R_l = C - W_l on 0 < r < h (latex "Residual R_l"). h = h_0/2 at the root, whose near field
+// runs one level finer (as for Yukawa), and h_l otherwise. R/sigma2 is fitted to 10^-n_digits absolute error in
+// x = 2r^2/h^2 - 1, then rescaled by sigma2:
+//   R = log(r/h) P_A(x) + P_B(x), with P_A = (-1)^(nu+1) sigma2 2^(1-nu)/Gamma(nu) z^nu I_nu(z) the log(r) coefficient
+//   of C. Fallback when either fit is too stiff (large lambda h): exact_kernel, reg_poly fits W_l and R = C - W_l is
+//   evaluated with C exact. When lambda h >= c, W_l = 0 and reg_poly is empty.
+template <typename Real>
+matern::ResidualFit FourierData<Real>::matern_residual_fit(int i_level, int n_digits) const {
+    matern::ResidualFit out;
+    const double lambda = fparam_, sigma2 = matern_sigma2_, beta = beta_;
+    const int nu = int(matern_nu_);
+    const double h = matern_box_size(i_level);
+    out.h = h;
+
+    if (lambda * h >= beta) { // W_l = 0, R_l = C
+        out.exact_kernel = true;
+        return out;
+    }
+
+    const MaternWindow win(prolate0_fun, matern::order(nu));
+    const MaternWindowedKernel W(win, matern::fourier_constant(nu, lambda, sigma2), lambda, h);
+    auto r_of_x = [h](double x) { return h * std::sqrt(0.5 * (x + 1.0)); };
+    const double pa_scale = ((nu % 2) ? 1.0 : -1.0) * std::pow(2.0, 1 - nu) / std::tgamma(double(nu));
+    auto PA = [&](double r) { // P_A / sigma2
+        const double z = lambda * r;
+        return pa_scale * std::pow(z, nu) * besseli_series(nu, z);
+    };
+    auto fa = [&](double x) { return PA(r_of_x(x)); };
+    auto fb = [&](double x) {
+        const double r = r_of_x(x);
+        const double logpart = (r == 0.0) ? 0.0 : std::log(r / h) * PA(r); // P_A(0) = 0
+        return (matern::kernel(nu, lambda, sigma2, r) - W(r)) / sigma2 - logpart;
+    };
+    out.log_poly = make_polyfit_abs_error<double>(n_digits, fa, -1.0, 1.0);
+    out.reg_poly = make_polyfit_abs_error<double>(n_digits, fb, -1.0, 1.0);
+
+    if (out.log_poly.empty() || out.reg_poly.empty()) {
+        out.exact_kernel = true;
+        out.log_poly.clear();
+        out.reg_poly = make_polyfit_abs_error<double>(n_digits, [&](double x) { return W(r_of_x(x)) / sigma2; },
+                                                      -1.0, 1.0);
+        if (out.reg_poly.empty())
+            throw std::runtime_error(std::format("Matern residual fit failed at level {} (lambda*h = {})", i_level,
+                                                 lambda * h));
+    }
+
+    for (auto &c : out.log_poly)
+        c *= sigma2;
+    for (auto &c : out.reg_poly)
+        c *= sigma2;
+    return out;
+}
+
+// W_l(0) at the same level/box-size convention as matern_residual_fit (latex "Diagonal").
+template <typename Real>
+double FourierData<Real>::matern_windowed_kernel_value_at_zero(int i_level) const {
+    const int nu = int(matern_nu_);
+    const double lambda = fparam_;
+    const MaternWindow win(prolate0_fun, matern::order(nu));
+    return MaternWindowedKernel(win, matern::fourier_constant(nu, lambda, matern_sigma2_), lambda,
+                                matern_box_size(i_level))(0.0);
 }
 
 template <typename T>

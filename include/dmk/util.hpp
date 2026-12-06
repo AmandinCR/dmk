@@ -59,8 +59,8 @@ class StackOrHeapBuffer {
 // or parsed (CLI args, table/CSV output, error messages). The inverse parsers
 // below are case-insensitive and ignore a leading "DMK_", so the C enum spelling
 // also round-trips.
-constexpr std::array<std::string_view, 6> ikernel_names = {
-    "yukawa", "laplace", "sqrt_laplace", "stokeslet", "stresslet", "laplace_dipole",
+constexpr std::array<std::string_view, 7> ikernel_names = {
+    "yukawa", "laplace", "sqrt_laplace", "stokeslet", "stresslet", "laplace_dipole", "matern",
 };
 
 constexpr std::array<std::string_view, 5> return_names = {

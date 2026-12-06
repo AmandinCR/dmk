@@ -71,10 +71,26 @@ void validate_create_args(dmk_communicator comm, const pdmk_params &params, int 
         fail("n_src and n_trg must be non-negative");
     if (n_src == 0)
         fail("n_src is zero: nothing to do");
-    if (params.kernel < DMK_YUKAWA || params.kernel > DMK_LAPLACE_DIPOLE)
+    if (params.kernel < DMK_YUKAWA || params.kernel > DMK_MATERN)
         fail("Invalid kernel: " + std::to_string(int(params.kernel)));
     if (params.kernel == DMK_YUKAWA && params.fparam <= 0.0)
         fail("Invalid yukawa lambda. lambda must be positive, got " + std::to_string(params.fparam));
+    if (params.kernel == DMK_MATERN) {
+        if (params.n_dim != 2)
+            fail("Matern kernel is only supported in 2D, got n_dim = " + std::to_string(params.n_dim));
+        if (params.matern_nu != 1.0 && params.matern_nu != 2.0 && params.matern_nu != 3.0)
+            fail("Invalid Matern nu. nu must be 1, 2 or 3, got " + std::to_string(params.matern_nu));
+        if (params.fparam <= 0.0)
+            fail("Invalid Matern lambda (fparam). lambda must be positive, got " + std::to_string(params.fparam));
+        if (params.matern_sigma2 <= 0.0)
+            fail("Invalid Matern sigma2. sigma2 must be positive, got " + std::to_string(params.matern_sigma2));
+        if (params.eval_src != DMK_POTENTIAL || params.eval_trg != DMK_POTENTIAL)
+            fail("Matern kernel only computes potentials (eval_src = eval_trg = DMK_POTENTIAL)");
+        if (params.use_periodic)
+            fail("Matern kernel does not support periodic boundary conditions");
+        if (params.eval_path != DMK_EVAL_PATH_CPU)
+            fail("Matern kernel is only supported on the CPU eval path");
+    }
     if (params.eval_src < DMK_POTENTIAL || params.eval_src > DMK_VELOCITY_PRESSURE)
         fail("Invalid eval_src: " + std::to_string(int(params.eval_src)));
     if (params.eval_trg < DMK_POTENTIAL || params.eval_trg > DMK_VELOCITY_PRESSURE)

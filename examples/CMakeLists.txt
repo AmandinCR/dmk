@@ -4,6 +4,12 @@ if (DMK_HAVE_MPI AND DMK_HAVE_OPENMP)
 
   add_executable(example_c example_c.c)
   target_link_libraries(example_c PRIVATE dmk MPI::MPI_C)
+
+  add_executable(test_matern test_matern.cpp)
+  target_link_libraries(test_matern PRIVATE dmk dmk_internal)
+
+  add_executable(matern_matvec matern_matvec.cpp)
+  target_link_libraries(matern_matvec PRIVATE dmk)
 endif()
 
 if (DMK_HAVE_MPI AND DMK_HAVE_OPENMP AND DMK_BUILD_PVFMM)

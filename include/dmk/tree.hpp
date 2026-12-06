@@ -511,6 +511,10 @@ Real get_self_interaction_constant(FourierData<Real> &fourier_data, dmk_ikernel 
     const double w0 = [&]() -> Real {
         if (kernel == DMK_YUKAWA)
             return fourier_data.yukawa_windowed_kernel_value_at_zero(i_level);
+        else if (kernel == DMK_MATERN)
+            // The plane waves add W_l(0) q_i at each source and the residual skips r = 0, so subtracting
+            // W_l(0) - C(0) leaves the diagonal term C(0) q_i = sigma2 q_i in the potential.
+            return fourier_data.matern_windowed_kernel_value_at_zero(i_level) - fourier_data.matern_sigma2();
         else if (kernel == DMK_LAPLACE) {
             const Real psi0 = fourier_data.prolate0_fun.eval_val(0.0);
             const auto c = fourier_data.prolate0_fun.intvals(fourier_data.beta());

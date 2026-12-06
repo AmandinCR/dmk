@@ -684,6 +684,49 @@ template residual_evaluator_func<float> make_evaluator_yukawa<float>(dmk_eval_ty
 template residual_evaluator_func<double> make_evaluator_yukawa<double>(dmk_eval_type, int, int, std::vector<double>,
                                                                        int);
 
+namespace {
+inline double horner_ascending(const std::vector<double> &c, double x) {
+    double v = 0;
+    for (int i = int(c.size()) - 1; i >= 0; --i)
+        v = v * x + c[i];
+    return v;
+}
+} // namespace
+
+template <typename Real>
+residual_evaluator_func<Real> make_evaluator_matern(const matern::ResidualFit &fit, double lambda, int nu,
+                                                    double sigma2) {
+    // R(r^2) for one pair, in x = 2r^2/h^2 - 1; the caller has already skipped pairs outside (thresh2, d2max).
+    auto residual = [=](double r2) {
+        const double hinv2 = 1.0 / (fit.h * fit.h);
+        const double x = 2 * r2 * hinv2 - 1;
+        if (fit.exact_kernel) // R = C - W, W fitted (empty when W = 0)
+            return matern::kernel(nu, lambda, sigma2, std::sqrt(r2)) - horner_ascending(fit.reg_poly, x);
+        return 0.5 * std::log(r2 * hinv2) * horner_ascending(fit.log_poly, x) + horner_ascending(fit.reg_poly, x);
+    };
+    return [=](Real rsc, Real cen, Real d2max, Real thresh2, int n_src, const Real *r_src, const Real *charge,
+               const Real *normals, int n_trg, const Real *r_trg, Real *pot) {
+        for (int t = 0; t < n_trg; ++t) {
+            double u = 0;
+            for (int s = 0; s < n_src; ++s) {
+                double r2 = 0;
+                for (int d = 0; d < 2; ++d) {
+                    const double dx = double(r_trg[t * 2 + d]) - double(r_src[s * 2 + d]);
+                    r2 += dx * dx;
+                }
+                if (r2 <= thresh2 || r2 >= d2max)
+                    continue;
+                u += residual(r2) * double(charge[s]);
+            }
+            pot[t] += Real(u);
+        }
+    };
+}
+
+template residual_evaluator_func<float> make_evaluator_matern<float>(const matern::ResidualFit &, double, int, double);
+template residual_evaluator_func<double> make_evaluator_matern<double>(const matern::ResidualFit &, double, int,
+                                                                       double);
+
 template <typename Real>
 direct_evaluator_func<Real> get_direct_evaluator(dmk_ikernel kernel, dmk_eval_type eval_level, int n_dim, Real lambda) {
     constexpr int MaxVecLen = sctl::DefaultVecLen<Real>();

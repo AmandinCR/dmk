@@ -4,6 +4,7 @@
 #include <cmath>
 #include <complex>
 #include <dmk.h>
+#include <dmk/matern.hpp>
 #include <dmk/prolate0_fun.hpp>
 #include <dmk/types.hpp>
 #include <sctl.hpp>
@@ -11,11 +12,31 @@
 
 namespace dmk {
 
+// DMK_MATERN: the window phi_m (m = 2, 3, 4) built from the prolate psi_c with c = pf.c, plus the moments M_2n used
+// for the cancellation-free difference-kernel series (latex/matern_dmk_method.tex, Sections 2 and 4).
+struct MaternWindow {
+    MaternWindow(const Prolate0Fun &pf, int m);
+
+    // phi_m(x) for x >= 0; zero for x > 1.
+    double phi(double x) const;
+    // Dhat_l(xi)/A for box size h: subtraction formula or the series, whichever is accurate at xi*h.
+    double difference_symbol(double xi, double h) const;
+    double difference_symbol_subtract(double xi, double h) const;
+    double difference_symbol_series(double xi, double h) const;
+
+    int m;
+    double c;                          // prolate bandwidth (beta)
+    std::vector<double> t, wpsi;       // Gauss-Legendre nodes on [0,1], weights w_j psi(t_j)/int_0^1 psi
+    std::vector<double> moments;       // M_2n, n = 0, 1, ...
+    std::vector<double> series_coeffs; // a_n = binom(n-1,m-1) M_2n (1-4^-n)/(2n)!, n >= m (index n-m)
+    double series_switch;              // use the series when xi*h < series_switch
+};
+
 template <typename T>
 struct FourierData {
     FourierData() = default;
     FourierData(dmk_ikernel kernel_, int n_dim_, T eps, int n_pw_win, int n_pw_diff, T fparam_, double beta,
-                const sctl::Vector<T> &boxsize_);
+                const sctl::Vector<T> &boxsize_, double matern_nu = 0.0, double matern_sigma2 = 1.0);
 
     T yukawa_windowed_kernel_value_at_zero(int i_level);
     void calc_planewave_coeff_matrices(int i_level, int n_order, int n_pw, sctl::Vector<std::complex<T>> &prox2pw,
@@ -30,6 +51,11 @@ struct FourierData {
         std::vector<double> reg_poly;
     };
     LocalCorrectionCoeffs local_correction_coeffs(int i_level, int n_digits);
+
+    // DMK_MATERN (2D): per-level residual fit of R_l = C - W_l, and W_l(0) for the self-correction.
+    matern::ResidualFit matern_residual_fit(int i_level, int n_digits) const;
+    double matern_windowed_kernel_value_at_zero(int i_level) const;
+    double matern_sigma2() const { return matern_sigma2_; }
 
     T beta() const { return beta_; }
 
@@ -50,6 +76,12 @@ struct FourierData {
     int n_levels_{0};
     T fparam_{0};
     T beta_{0};
+    double matern_nu_{0};
+    double matern_sigma2_{1};
+    // DMK_MATERN: box size of the level-i residual (h_0/2 at the root, whose near field runs one level finer).
+    double matern_box_size(int i_level) const {
+        return (i_level == 0) ? 0.5 * double(box_sizes_[0]) : double(box_sizes_[i_level]);
+    }
 
     struct kernel_params windowed_kernel_;
     sctl::Vector<struct kernel_params> difference_kernels_;
